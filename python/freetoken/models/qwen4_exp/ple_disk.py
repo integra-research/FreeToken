@@ -9,6 +9,7 @@ import os
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from time import perf_counter_ns
 from typing import Sequence
 
 import safetensors
@@ -30,6 +31,8 @@ from .weight import (
 
 _IO_URING_ENV = "FREETOKEN_PLE_IO_URING"
 _SYNC_ENV = "FREETOKEN_PLE_SYNC"  # auto | wait | gate
+_CACHE_BYTES_ENV = "FREETOKEN_PLE_ROW_CACHE_BYTES"
+_STATS_EVERY_ENV = "FREETOKEN_PLE_ROW_STATS_EVERY"
 
 logger = init_logger(__name__)
 
@@ -163,6 +166,12 @@ class DiskRowTable:
             raise ValueError(
                 f"PLE row source holds {source.total_rows} rows but the hash addresses {need}; incomplete checkpoint?"
             )
+        retained_cache_bytes = int(os.getenv(_CACHE_BYTES_ENV, "0"))
+        self._stats_every = int(os.getenv(_STATS_EVERY_ENV, "0"))
+        if retained_cache_bytes < 0 or self._stats_every < 0:
+            raise ValueError(f"{_CACHE_BYTES_ENV} and {_STATS_EVERY_ENV} must be nonnegative")
+        self._fill_count = 0
+        self._read_ns = 0
         self._store = PleStore(
             paths=list(source.paths),
             extent_file=list(source.extent_file),
@@ -175,6 +184,7 @@ class DiskRowTable:
             head_offsets=offsets,
             eos_token_id=self.eos_token_id,
             use_io_uring=os.getenv(_IO_URING_ENV, "1") != "0",
+            retained_cache_bytes=retained_cache_bytes,
         )
         self._device = torch.device("cuda", torch.cuda.current_device())
         self._token_bytes = self.heads * self._row_bytes
@@ -209,7 +219,10 @@ class DiskRowTable:
         self._token_readback = alloc_pinned_tensor(max_graph_rows, dtype=torch.int32)
         self._readback_event = torch.cuda.Event()
         sync = "wait-sync" if self._wait_sync else "launch-gating"
-        logger.info_rank0(f"PLE disk backend: {self._store.io_backend()}, {sync}")
+        logger.info_rank0(
+            f"PLE disk backend: {self._store.io_backend()}, depth {self._store.io_depth}, {sync}, "
+            f"retained cache {self._store.io_stats()['cache_bytes']} bytes"
+        )
         self._worker = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-fill")
             if self._wait_sync and torch.version.hip is not None else None
@@ -271,7 +284,14 @@ class DiskRowTable:
         for run in runs:
             self._store.stage(run.data_ptr(), run.numel() - 2, pinned.data_ptr() + offset * self._token_bytes)
             offset += run.numel() - 2
+        read_start = perf_counter_ns() if self._stats_every else 0
         self._store.flush(self._flag.data_ptr() if graph and self._wait_sync else 0)
+        if self._stats_every:
+            self._read_ns += perf_counter_ns() - read_start
+            self._fill_count += 1
+            if self._fill_count % self._stats_every == 0:
+                stats = {**self._store.io_stats(), "fill_count": self._fill_count, "read_ns": self._read_ns}
+                logger.info_rank0(f"PLE row I/O cumulative: {stats}")
 
     def _ple_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.image_token_id is None:

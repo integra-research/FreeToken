@@ -27,6 +27,7 @@ import struct
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from time import perf_counter_ns
 from typing import Sequence
 
 import torch
@@ -232,7 +233,16 @@ class EngramHost:
         self._readback_event = torch.cuda.Event()
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="engram-fill")
         self._pending: Future | None = None
-        logger.info_rank0(f"Engram disk backend: {self.tables[0].store.io_backend()}, {'wait-sync' if self.wait_sync else 'launch-gating'}")
+        self._stats_every = int(os.getenv("FREETOKEN_ENGRAM_ROW_STATS_EVERY", "0"))
+        if self._stats_every < 0:
+            raise ValueError("FREETOKEN_ENGRAM_ROW_STATS_EVERY must be nonnegative")
+        self._fill_count = 0
+        self._read_ns = [0] * len(self.tables)
+        store = self.tables[0].store
+        logger.info_rank0(
+            f"Engram disk backend: {store.io_backend()}, depth {store.io_depth}, "
+            f"{'wait-sync' if self.wait_sync else 'launch-gating'}"
+        )
 
     def close(self) -> None:
         self._worker.shutdown(wait=True)
@@ -247,7 +257,16 @@ class EngramHost:
         ids = torch.cat([self.hash.row_ids(tokens, ctx) for ctx, tokens in runs]) if runs else torch.empty(0, len(self.tables), self.hash.n_cols, dtype=torch.int64)
         for l, table in enumerate(self.tables):
             table.stage(ids[:, l], graph=graph)
+            read_start = perf_counter_ns() if self._stats_every else 0
             table.flush(signal=graph and self.wait_sync)
+            if self._stats_every:
+                self._read_ns[l] += perf_counter_ns() - read_start
+        if self._stats_every:
+            self._fill_count += 1
+            if self._fill_count % self._stats_every == 0:
+                stats = [{**table.store.io_stats(), "read_ns": read_ns}
+                         for table, read_ns in zip(self.tables, self._read_ns)]
+                logger.info_rank0(f"Engram row I/O cumulative after {self._fill_count} fills: {stats}")
 
     @torch.inference_mode()
     def _deferred_fill(self, bs: int, histories: list[tuple[int, ...]]) -> None:
