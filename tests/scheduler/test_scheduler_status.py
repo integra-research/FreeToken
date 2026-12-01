@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
-from freetoken.scheduler.status import SchedulerStatusReporter, _usage_ratio
+from freetoken.scheduler.status import SchedulerStatusReporter, SchedulerTrace, _usage_ratio
 
 
 def _reporter(interval=40):
@@ -169,3 +170,26 @@ def test_moe_stats_line_follows_each_decode_line():
         rep.report_batch(_decode_batch(1), running_reqs=1, queue_reqs=0, kv_used_pages=1, kv_total_pages=10, page_size=1)
     assert len(calls) == 2
     assert [line.split(",")[0] for line in logs] == ["Decode batch", "MoE decode"] * 2
+
+
+def test_batch_trace_preserves_first_admission_wait_when_chunks_continue():
+    logs = []
+    trace = SchedulerTrace(log=logs.append, clock=lambda: 2.0)
+    stats = SimpleNamespace(enqueued_at=0.5, first_chunk_at=1.0)
+    batch = SimpleNamespace(
+        phase="prefill", reqs=[SimpleNamespace(uid=3, stats=stats)],
+        prompt_admissions=[(3, 4096, 320)], log_new_tokens=1024, log_cached_tokens=320,
+    )
+    trace.batch_scheduled(batch, started_at=1.75, prefill_pending=2, decode_ready=1)
+    batch.prompt_admissions = []
+    batch.log_cached_tokens = 0
+    trace.batch_scheduled(batch, started_at=1.875, prefill_pending=1, decode_ready=1)
+
+    first, continuation = [json.loads(line.removeprefix("Scheduler trace: ")) for line in logs]
+    assert (first["phase"], first["decode_ready"], first["prefill_pending"], first["scheduler_ms"]) == (
+        "prefill", 1, 2, 250.0,
+    )
+    assert first["admissions"] == [{"uid": 3, "prompt_tokens": 4096, "cached_tokens": 320, "queue_ms": 500.0}]
+    assert continuation["req_uids"] == [3]
+    assert continuation["new_prompt_tokens"] == 1024
+    assert continuation["admissions"] == []

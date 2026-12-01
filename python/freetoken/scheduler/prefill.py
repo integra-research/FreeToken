@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
     from .cache import CacheManager
     from .decode import DecodeManager
+    from .status import SchedulerTrace
     from .table import TableManager
 
 logger = init_logger(__name__)
@@ -58,6 +59,7 @@ class PrefillAdder:
     reserved_swa: int = 0
     # slots a decode step may hold past a request's own length; reserved with it
     token_headroom: int = 0
+    trace: SchedulerTrace | None = None
 
     def __post_init__(self) -> None:
         if not self.pass_budget:
@@ -72,6 +74,8 @@ class PrefillAdder:
 
     def _try_allocate_one(self, req: PendingReq):
         if self.table_manager.available_size == 0:
+            if self.trace is not None:
+                self.trace.admission_blocked(req.uid, "active_requests", required_slots=1, available_slots=0)
             return None
 
         # TODO: consider host cache match case (it needs the same replay cap)
@@ -85,11 +89,17 @@ class PrefillAdder:
             req.input_len + req.output_len + self.token_headroom, cached_len
         )
 
-        if estimated_size + self.reserved_size > self.cache_manager.available_size:
+        total_needed = estimated_size + self.reserved_size
+        available = self.cache_manager.available_size
+        if total_needed > available:
+            self._trace_kv_block(req, "before_prefix_lock", estimated_size, available, cached_len)
             return None
         self.cache_manager.lock(handle)
-        if estimated_size + self.reserved_size > self.cache_manager.available_size:
-            return self.cache_manager.unlock(handle)
+        available = self.cache_manager.available_size
+        if total_needed > available:
+            self.cache_manager.unlock(handle)
+            self._trace_kv_block(req, "after_prefix_lock", estimated_size, available, cached_len)
+            return None
 
         # Second currency (hybrid GDN): reserve 1 live + 2 ping-pong state slots; evict tree
         # snapshots if the pool is short, fail admission if still short (mirrors the KV gate).
@@ -98,7 +108,12 @@ class PrefillAdder:
             if pool.num_free_slots < 3:
                 self.cache_manager.ensure_mamba_slots(3)
             if pool.num_free_slots < 3:
-                return self.cache_manager.unlock(handle)
+                self.cache_manager.unlock(handle)
+                if self.trace is not None:
+                    self.trace.admission_blocked(
+                        req.uid, "linear_state", required_slots=3, available_slots=pool.num_free_slots
+                    )
+                return None
 
         # Third currency (SWA): refuse admission unless the swa pool can seat this request's first
         # chunk / one window (the per-chunk charge is in _add_one_req; the reclaim -- radix
@@ -111,8 +126,15 @@ class PrefillAdder:
             need_swa = div_ceil(
                 min(max(extend_len, 1), self.cache_manager.sliding_window_size) + 1, ps
             ) * ps
-            if self.cache_manager.swa_available_size - self.reserved_swa < need_swa:
-                return self.cache_manager.unlock(handle)
+            available_swa = self.cache_manager.swa_available_size
+            if available_swa - self.reserved_swa < need_swa:
+                self.cache_manager.unlock(handle)
+                if self.trace is not None:
+                    self.trace.admission_blocked(
+                        req.uid, "swa", required_tokens=need_swa,
+                        reserved_tokens=self.reserved_swa, available_tokens=available_swa,
+                    )
+                return None
 
         table_idx = self.table_manager.allocate()
         if cached_len > 0:  # NOTE: set the cached part
@@ -134,6 +156,16 @@ class PrefillAdder:
             ping_pong = tuple(pool.alloc(2))
 
         return handle, table_idx, linear_slot_idx, ping_pong, mr.mamba_value
+
+    def _trace_kv_block(
+        self, req: PendingReq, stage: str, required_tokens: int, available_tokens: int, cached_tokens: int
+    ) -> None:
+        if self.trace is not None:
+            self.trace.admission_blocked(
+                req.uid, "kv", stage=stage, required_tokens=required_tokens,
+                reserved_tokens=self.reserved_size, available_tokens=available_tokens,
+                cached_tokens=cached_tokens, prompt_tokens=req.input_len, output_tokens=req.output_len,
+            )
 
     def _add_one_req(
         self,
@@ -176,6 +208,8 @@ class PrefillAdder:
             if 0 < chunk_size < remain_len:
                 aligned = align_down(cached_len + chunk_size, ps) - cached_len
                 if aligned <= 0:
+                    if self.trace is not None:
+                        self.trace.admission_blocked(pending_req.uid, "chunk_alignment")
                     return None
                 chunk_size = aligned
         align = self.cache_manager.prefill_chunk_align
@@ -192,6 +226,8 @@ class PrefillAdder:
             cut = next((hi for item in pending_req.mm_items for lo, hi in item.offsets if lo < end < hi), None)
             if cut is not None and self.token_budget < self.pass_budget and cut - cached_len <= self.pass_budget:
                 # other requests took part of this pass; a pass of its own holds the image whole
+                if self.trace is not None:
+                    self.trace.admission_blocked(pending_req.uid, "image_chunk")
                 return None
             chunk_size = end - cached_len
         if self.cache_manager.swa_paged:
@@ -237,6 +273,8 @@ class PrefillAdder:
 
     def try_add_one(self, pending_req: PendingReq) -> Req | None:
         if self.token_budget <= 0:
+            if self.trace is not None:
+                self.trace.admission_blocked(pending_req.uid, "chunk_budget")
             return None
 
         if chunked_req := pending_req.chunked_req:
@@ -285,6 +323,7 @@ class PrefillManager:
     keep_images_whole: bool = False
     token_headroom: int = 0
     pending_list: List[PendingReq] = field(default_factory=list)
+    trace: SchedulerTrace | None = None
 
     def add_one_req(self, req: UserMsg) -> None:
         stats = ReqStats(enqueued_at=time.perf_counter())
@@ -313,6 +352,7 @@ class PrefillManager:
             encoder_cache=self.encoder_cache,
             keep_images_whole=self.keep_images_whole,
             token_headroom=self.token_headroom,
+            trace=self.trace,
         )
         reqs: List[Req] = []
         chunked_list: List[PendingReq] = []
@@ -325,6 +365,8 @@ class PrefillManager:
         for pending_req in self.pending_list:
             is_continuation = pending_req.chunked_req is not None
             if req := adder.try_add_one(pending_req):
+                if self.trace is not None:
+                    self.trace.clear_admission_block(pending_req.uid)
                 pending_req.chunked_req = None
                 if isinstance(req, ChunkedReq):
                     pending_req.chunked_req = req
@@ -366,6 +408,8 @@ class PrefillManager:
         for i, req in enumerate(self.pending_list):
             if req.uid == uid:
                 self.pending_list.pop(i)
+                if self.trace is not None:
+                    self.trace.clear_admission_block(uid)
                 return req.chunked_req
         return None
 

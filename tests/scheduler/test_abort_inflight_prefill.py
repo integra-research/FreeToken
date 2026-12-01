@@ -224,3 +224,35 @@ def test_post_terminal_overlap_step_is_dropped():
     assert [m for m in sent if isinstance(m, DetokenizeMsg)] == terminal  # no 2nd msg
     assert req.output_len == output_len_before                           # no append
     cm.check_integrity()
+
+
+def test_admission_trace_distinguishes_table_and_linear_state_until_cancel():
+    import json
+
+    from freetoken.scheduler.status import SchedulerTrace
+
+    pool, cm, tm, dm, pm, _sent, stub = _setup()
+    running = _launch_req(pool, cm, tm, torch.arange(1, 13, dtype=torch.int32))
+    dm.filter_reqs([running])
+    allocated_tables = [tm.allocate() for _ in range(tm.available_size)]
+    extra_linear_slots = pool.alloc(pool.num_free_slots - 2)
+    pm.pending_list = [
+        PendingReq(UID + 1, torch.arange(100, 112, dtype=torch.int32), SamplingParams(max_tokens=4))
+    ]
+    logs = []
+    pm.trace = SchedulerTrace(log=logs.append)
+
+    assert pm.schedule_next_batch(64) is None
+    for table_idx in allocated_tables:
+        tm.free(table_idx)
+    assert pm.schedule_next_batch(64) is None
+
+    events = [json.loads(line.removeprefix("Scheduler trace: ")) for line in logs]
+    assert [(e["uid"], e["reason"], e["required_slots"], e["available_slots"]) for e in events] == [
+        (UID + 1, "active_requests", 1, 0),
+        (UID + 1, "linear_state", 3, 2),
+    ]
+    Scheduler._process_one_msg(stub, AbortBackendMsg(uid=UID))
+    assert running.table_idx == -1
+    assert pm.schedule_next_batch(64).prompt_admissions == [(UID + 1, 12, 0)]
+    pool.free(extra_linear_slots)
