@@ -19,6 +19,8 @@ class SchedulerConfig(EngineConfig):
     decode_log_interval: int = 40
     scheduler_trace: bool = False
     prefill_decode_burst: int = 0
+    prefill_admission_window: int = 1
+    prefill_admission_max_bypasses: int = 2
     special_token_ckpt: bool = False
 
     # networking config

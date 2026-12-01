@@ -109,6 +109,8 @@ class Scheduler(SchedulerIOMixin):
             keep_images_whole=self._bidirectional_mm,
             token_headroom=token_headroom,
             trace=self._trace,
+            admission_window=config.prefill_admission_window,
+            admission_max_bypasses=config.prefill_admission_max_bypasses,
         )
 
         # some alias for easy access

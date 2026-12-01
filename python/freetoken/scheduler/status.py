@@ -12,7 +12,7 @@ from freetoken.core import Batch
 class SchedulerTrace:
     log: Callable[[str], None]
     clock: Callable[[], float] = time.perf_counter
-    _last_block: tuple[int, str, str | None] | None = field(default=None, init=False)
+    _last_blocks: dict[int, tuple[str, str | None]] = field(default_factory=dict, init=False)
 
     def _emit(self, event: str, **fields) -> None:
         self.log("Scheduler trace: " + json.dumps(
@@ -21,15 +21,14 @@ class SchedulerTrace:
         ))
 
     def admission_blocked(self, uid: int, reason: str, *, stage: str | None = None, **fields) -> None:
-        block = uid, reason, stage
-        if block == self._last_block:
+        block = reason, stage
+        if block == self._last_blocks.get(uid):
             return
-        self._last_block = block
+        self._last_blocks[uid] = block
         self._emit("admission_blocked", uid=uid, reason=reason, stage=stage, **fields)
 
     def clear_admission_block(self, uid: int) -> None:
-        if self._last_block is not None and self._last_block[0] == uid:
-            self._last_block = None
+        self._last_blocks.pop(uid, None)
 
     def batch_scheduled(
         self,

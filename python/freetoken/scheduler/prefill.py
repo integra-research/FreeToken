@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Tuple
 
@@ -324,6 +325,8 @@ class PrefillManager:
     token_headroom: int = 0
     pending_list: List[PendingReq] = field(default_factory=list)
     trace: SchedulerTrace | None = None
+    admission_window: int = 1
+    admission_max_bypasses: int = 2
 
     def add_one_req(self, req: UserMsg) -> None:
         stats = ReqStats(enqueued_at=time.perf_counter())
@@ -338,6 +341,52 @@ class PrefillManager:
                 stats=stats,
             )
         )
+
+    def _try_admission_window(
+        self, head: int, adder: PrefillAdder, attempted: set[int]
+    ) -> tuple[int, Req] | None:
+        candidates = []
+        end = min(head + self.admission_window, len(self.pending_list))
+        for index in range(head, end):
+            pending = self.pending_list[index]
+            if pending.chunked_req is not None or pending.admission_bypasses >= self.admission_max_bypasses:
+                break
+            candidates.append((pending.input_len, index))
+        if len(candidates) < 2:
+            return None
+
+        # Use the normal resource checks, including the recheck with the matched prefix locked.
+        # Probe each candidate once: a rejection may still have touched prefix-cache state.
+        for _, index in sorted(candidates):
+            attempted.add(index)
+            req = adder.try_add_one(self.pending_list[index])
+            if req is not None:
+                for skipped in range(head, index):
+                    self.pending_list[skipped].admission_bypasses += 1
+                return index, req
+        return None
+
+    def _admit(self, adder: PrefillAdder) -> Iterator[tuple[int, Req]]:
+        look_ahead = self.admission_window > 1
+        attempted: set[int] = set()
+        selected = -1
+        for index, pending in enumerate(self.pending_list):
+            if look_ahead and pending.chunked_req is None:
+                look_ahead = False
+                if adder.token_budget > 0 and self.table_manager.available_size > 0:
+                    first = self._try_admission_window(index, adder, attempted)
+                    if first is not None:
+                        selected, req = first
+                        yield selected, req
+
+            if index == selected:
+                continue
+            if index in attempted:
+                return  # the FIFO head already failed this pass
+            req = adder.try_add_one(pending)
+            if req is None:
+                return
+            yield index, req
 
     def schedule_next_batch(self, prefill_budget: int) -> Batch | None:
         if len(self.pending_list) == 0:
@@ -362,42 +411,48 @@ class PrefillManager:
         # once at admission, so continuation chunks (already-chunked reqs) contribute 0.
         log_new_tokens = 0
         log_cached_tokens = 0
-        for pending_req in self.pending_list:
+        admitted: set[int] | None = set() if self.admission_window > 1 else None
+        for index, req in self._admit(adder):
+            pending_req = self.pending_list[index]
             is_continuation = pending_req.chunked_req is not None
-            if req := adder.try_add_one(pending_req):
-                if self.trace is not None:
-                    self.trace.clear_admission_block(pending_req.uid)
-                pending_req.chunked_req = None
-                if isinstance(req, ChunkedReq):
-                    pending_req.chunked_req = req
-                    chunked_list.append(pending_req)
-                reqs.append(req)
-                if not is_continuation:
-                    # Record the COMPLETE prompt length and the prefix-cache hit on the
-                    # first chunk. The scheduler publishes them only after _prepare_batch
-                    # succeeds; continuation chunks must never publish them again.
-                    prompt_admissions.append(
-                        (req.uid, pending_req.input_len, req.cache_handle.cached_len)
-                    )
-                    # The first prefill chunk is launching: queue time ends here and the
-                    # prompt span starts (ReqStats carries both to the final chunk's Req).
-                    pending_req.stats.first_chunk_at = time.perf_counter()
-                    pending_req.stats.cache_n = req.cache_handle.cached_len
-                    pending_req.stats.prompt_n = pending_req.input_len - req.cache_handle.cached_len
-                    if pending_req.mm_items and self.encoder_cache is not None:
-                        # claim the rows every chunk of this request will gather; the entry outlives the chunks
-                        for item in pending_req.mm_items:
-                            self.encoder_cache.register(
-                                item.hash, req.uid, mm_rows_after(item, req.cache_handle.cached_len)
-                            )
-                log_new_tokens += req.extend_len
-                if not is_continuation:
-                    log_cached_tokens += req.cache_handle.cached_len
-            else:
-                break  # We cannot add more requests
+            if admitted is not None:
+                admitted.add(index)
+            if self.trace is not None:
+                self.trace.clear_admission_block(pending_req.uid)
+            pending_req.chunked_req = None
+            if isinstance(req, ChunkedReq):
+                pending_req.chunked_req = req
+                chunked_list.append(pending_req)
+            reqs.append(req)
+            if not is_continuation:
+                # Record the COMPLETE prompt length and the prefix-cache hit on the
+                # first chunk. The scheduler publishes them only after _prepare_batch
+                # succeeds; continuation chunks must never publish them again.
+                prompt_admissions.append(
+                    (req.uid, pending_req.input_len, req.cache_handle.cached_len)
+                )
+                # The first prefill chunk is launching: queue time ends here and the
+                # prompt span starts (ReqStats carries both to the final chunk's Req).
+                pending_req.stats.first_chunk_at = time.perf_counter()
+                pending_req.stats.cache_n = req.cache_handle.cached_len
+                pending_req.stats.prompt_n = pending_req.input_len - req.cache_handle.cached_len
+                if pending_req.mm_items and self.encoder_cache is not None:
+                    # claim the rows every chunk of this request will gather; the entry outlives the chunks
+                    for item in pending_req.mm_items:
+                        self.encoder_cache.register(
+                            item.hash, req.uid, mm_rows_after(item, req.cache_handle.cached_len)
+                        )
+            log_new_tokens += req.extend_len
+            if not is_continuation:
+                log_cached_tokens += req.cache_handle.cached_len
         if len(reqs) == 0:
             return None
-        self.pending_list = chunked_list + self.pending_list[len(reqs) :]
+        waiting = (
+            self.pending_list[len(reqs) :]
+            if admitted is None
+            else [pending for index, pending in enumerate(self.pending_list) if index not in admitted]
+        )
+        self.pending_list = chunked_list + waiting
         batch = Batch(reqs=reqs, phase="prefill")
         batch.log_new_tokens = log_new_tokens
         batch.log_cached_tokens = log_cached_tokens
