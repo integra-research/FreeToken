@@ -18,6 +18,7 @@ class SchedulerConfig(EngineConfig):
     offline_mode: bool = False
     decode_log_interval: int = 40
     scheduler_trace: bool = False
+    prefill_decode_burst: int = 0
     special_token_ckpt: bool = False
 
     # networking config

@@ -153,6 +153,7 @@ class Scheduler(SchedulerIOMixin):
             min(config.max_extend_tokens, _chunk_cap) if _chunk_cap else config.max_extend_tokens
         )
         self.config = config
+        self._prefill_burst = 0
         self._model_is_mrope = config.model_config.model_is_mrope
         self._warned_cut_image = False
         moe_cache = getattr(self.engine, "moe_offload_cache", None)
@@ -970,13 +971,23 @@ class Scheduler(SchedulerIOMixin):
             started_at = trace.clock()
             prefill_pending = len(self.prefill_manager.pending_list)
             decode_ready = len(self.decode_manager.running_reqs)
-        batch = (
-            self.prefill_manager.schedule_next_batch(self.prefill_budget)
-            or self.decode_manager.schedule_next_batch()
-        )
+        burst_limit = self.config.prefill_decode_burst
+        decode_competing = burst_limit > 0 and self.decode_manager.runnable
+        if decode_competing and self._prefill_burst >= burst_limit:
+            batch = (
+                self.decode_manager.schedule_next_batch()
+                or self.prefill_manager.schedule_next_batch(self.prefill_budget)
+            )
+        else:
+            batch = (
+                self.prefill_manager.schedule_next_batch(self.prefill_budget)
+                or self.decode_manager.schedule_next_batch()
+            )
         if batch is None:
             return None
         forward_input = self._prepare_batch(batch)
+        if burst_limit > 0:
+            self._prefill_burst = self._prefill_burst + 1 if decode_competing and batch.is_prefill else 0
         if trace is not None:
             trace.batch_scheduled(
                 batch, started_at=started_at, prefill_pending=prefill_pending, decode_ready=decode_ready

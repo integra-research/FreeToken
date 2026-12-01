@@ -454,6 +454,16 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--prefill-decode-burst",
+        type=int,
+        default=ServerArgs.prefill_decode_burst,
+        help=(
+            "Maximum consecutive prefill batches while decode is ready before scheduling one "
+            "decode batch. 0 keeps prefill-first scheduling."
+        ),
+    )
+
+    parser.add_argument(
         "--scheduler-trace",
         action="store_true",
         help="Log JSON scheduler batch choices and prefill admission stalls for profiling.",
@@ -1069,6 +1079,9 @@ def parse_args(
             parser.error("--nvfp4-backend cannot be combined with --quant-backend; write --quant-backend moe.nvfp4=... instead")
         if entry:
             kwargs["quant_backend"] = entry
+
+    if kwargs["prefill_decode_burst"] < 0:
+        parser.error("--prefill-decode-burst must be >= 0")
 
     # an empty flag usually means an unset shell variable; refuse it rather than serve open
     if kwargs["api_key"] == "":
