@@ -49,6 +49,7 @@ parsers all resolve automatically from the checkpoint and the GPU.
 | `--max-prefill-length` | 8192 | Chunked-prefill chunk size in tokens; with offloaded experts see [performance/prefill.md](performance/prefill.md) |
 | `--cuda-graph-max-bs`, `--graph` | = max running requests | Max batch size captured as CUDA graphs |
 | `--decode-log-interval` | 40 | Scheduler status line every N decode steps |
+| `--scheduler-trace` | off | Log batch selections and prefill admission stalls as JSON on rank 0. Timestamps and scheduling durations come from the host clock |
 
 ### Choosing a GPU
 

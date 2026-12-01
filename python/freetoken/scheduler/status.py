@@ -1,10 +1,68 @@
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Callable
 
 from freetoken.core import Batch
+
+
+@dataclass
+class SchedulerTrace:
+    log: Callable[[str], None]
+    clock: Callable[[], float] = time.perf_counter
+    _last_block: tuple[int, str, str | None] | None = field(default=None, init=False)
+
+    def _emit(self, event: str, **fields) -> None:
+        self.log("Scheduler trace: " + json.dumps(
+            {"event": event, "monotonic_s": self.clock(), **fields},
+            separators=(",", ":"),
+        ))
+
+    def admission_blocked(self, uid: int, reason: str, *, stage: str | None = None, **fields) -> None:
+        block = uid, reason, stage
+        if block == self._last_block:
+            return
+        self._last_block = block
+        self._emit("admission_blocked", uid=uid, reason=reason, stage=stage, **fields)
+
+    def clear_admission_block(self, uid: int) -> None:
+        if self._last_block is not None and self._last_block[0] == uid:
+            self._last_block = None
+
+    def batch_scheduled(
+        self,
+        batch: Batch,
+        *,
+        started_at: float,
+        prefill_pending: int,
+        decode_ready: int,
+    ) -> None:
+        stats_by_uid = {req.uid: req.stats for req in batch.reqs}
+        admissions = []
+        for uid, prompt_tokens, cached_tokens in batch.prompt_admissions:
+            stats = stats_by_uid[uid]
+            queue_ms = None
+            if stats.enqueued_at is not None and stats.first_chunk_at is not None:
+                queue_ms = (stats.first_chunk_at - stats.enqueued_at) * 1000
+            admissions.append({
+                "uid": uid,
+                "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
+                "queue_ms": queue_ms,
+            })
+        self._emit(
+            "batch_scheduled",
+            phase=batch.phase,
+            prefill_pending=prefill_pending,
+            decode_ready=decode_ready,
+            req_uids=list(stats_by_uid),
+            new_prompt_tokens=batch.log_new_tokens,
+            cached_prompt_tokens=batch.log_cached_tokens,
+            scheduler_ms=(self.clock() - started_at) * 1000,
+            admissions=admissions,
+        )
 
 
 @dataclass

@@ -110,6 +110,44 @@ def test_radix_hit_admission_reports_nonzero_cached_tokens():
     assert batch.log_cached_tokens == cached_len
 
 
+def test_kv_admission_trace_reports_prefix_lock_and_clears_on_admit():
+    import json
+    from types import SimpleNamespace
+
+    from freetoken.core import SamplingParams
+    from freetoken.scheduler.scheduler import Scheduler
+    from freetoken.scheduler.status import SchedulerTrace
+    from freetoken.scheduler.utils import PendingReq
+
+    cm, tm, dm, pm = _build_managers(num_pages=64)
+    _drive_chunked_prefill(cm, tm, pm, n_chunks=3)
+    pm.pending_list = [PendingReq(UID + 1, torch.arange(100, 116, dtype=torch.int32), SamplingParams(max_tokens=4))]
+    running = pm.schedule_next_batch(64).reqs[0]
+    cm.allocate_paged([running])
+    running.complete_one()
+    dm.filter_reqs([running])
+
+    logs = []
+    pm.trace = SchedulerTrace(log=logs.append)
+    pm.pending_list = [PendingReq(UID + 2, torch.arange(46, dtype=torch.int32), SamplingParams(max_tokens=4))]
+    assert pm.schedule_next_batch(64) is None
+    assert pm.schedule_next_batch(64) is None
+    event, = (json.loads(line.removeprefix("Scheduler trace: ")) for line in logs)
+    assert (event["event"], event["uid"], event["reason"], event["stage"]) == (
+        "admission_blocked", UID + 2, "kv", "after_prefix_lock",
+    )
+    assert event["cached_tokens"] == 24
+    assert event["required_tokens"] == 26
+    assert event["reserved_tokens"] == 3
+    assert event["available_tokens"] == 24
+    assert cm.prefix_cache.size_info.protected_size == 0
+
+    assert dm.abort_req(UID + 1) is running
+    Scheduler._free_req_resources(SimpleNamespace(cache_manager=cm, table_manager=tm, spec=None), running)
+    batch = pm.schedule_next_batch(64)
+    assert batch.prompt_admissions == [(UID + 2, 46, 24)]
+    assert len(logs) == 1
+
 def test_chunked_prompt_admission_reports_complete_length_once():
     """The first prepared chunk carries the full prompt usage; continuations carry none."""
     from freetoken.core import SamplingParams

@@ -453,6 +453,12 @@ def parse_args(
         help="Print one decode scheduler status line every N decode forwards.",
     )
 
+    parser.add_argument(
+        "--scheduler-trace",
+        action="store_true",
+        help="Log JSON scheduler batch choices and prefill admission stalls for profiling.",
+    )
+
     kv_capacity_group = parser.add_mutually_exclusive_group()
     kv_capacity_group.add_argument(
         "--num-pages",

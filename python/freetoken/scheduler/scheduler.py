@@ -36,7 +36,7 @@ from .decode import DecodeManager
 from .io import SchedulerIOMixin
 from .mm import cut_image_spans, plan_mm_batch
 from .prefill import ChunkedReq, PrefillManager
-from .status import SchedulerStatusReporter
+from .status import SchedulerStatusReporter, SchedulerTrace
 from .table import TableManager
 
 if TYPE_CHECKING:
@@ -98,6 +98,9 @@ class Scheduler(SchedulerIOMixin):
         token_headroom = config.decode_rows_per_req - 1
         self.decode_manager = DecodeManager(config.page_size, token_headroom=token_headroom)
         self._bidirectional_mm = any(getattr(g, "bidirectional_mm_blocks", False) for g in config.model_config.attention_groups)
+        self._trace = (
+            SchedulerTrace(log=logger.info_rank0) if config.scheduler_trace and config.tp_info.rank == 0 else None
+        )
         self.prefill_manager = PrefillManager(
             self.cache_manager,
             self.table_manager,
@@ -105,6 +108,7 @@ class Scheduler(SchedulerIOMixin):
             encoder_cache=self.engine.encoder_cache,
             keep_images_whole=self._bidirectional_mm,
             token_headroom=token_headroom,
+            trace=self._trace,
         )
 
         # some alias for easy access
@@ -961,7 +965,11 @@ class Scheduler(SchedulerIOMixin):
             )
 
     def _schedule_next_batch(self) -> ForwardInput | None:
-        # TODO: support other policies: e.g. DECODE first
+        trace = self._trace
+        if trace is not None:
+            started_at = trace.clock()
+            prefill_pending = len(self.prefill_manager.pending_list)
+            decode_ready = len(self.decode_manager.running_reqs)
         batch = (
             self.prefill_manager.schedule_next_batch(self.prefill_budget)
             or self.decode_manager.schedule_next_batch()
@@ -969,6 +977,10 @@ class Scheduler(SchedulerIOMixin):
         if batch is None:
             return None
         forward_input = self._prepare_batch(batch)
+        if trace is not None:
+            trace.batch_scheduled(
+                batch, started_at=started_at, prefill_pending=prefill_pending, decode_ready=decode_ready
+            )
         self._report_prompt_admissions(batch)
         return forward_input
 
