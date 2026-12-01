@@ -14,6 +14,7 @@ prompt is inserted once when the final (non-chunked) chunk is processed.
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 CHUNK = 8
@@ -315,3 +316,116 @@ def test_the_sliding_window_pool_cap_cannot_recut_an_image():
         for r in batch.reqs:
             r.complete_one()
     assert ends[0] == 4900 and ends[-1] == 6000
+
+
+@pytest.mark.parametrize(("window", "first_uid"), [(1, 10), (3, 12)])
+def test_shortest_admission_uses_fifo_ties_and_respects_the_window(window, first_uid):
+    from freetoken.core import SamplingParams
+    from freetoken.scheduler.utils import PendingReq
+
+    cm, _tm, _dm, pm = _build_managers(num_pages=64)
+    pm.admission_window = window
+    pm.pending_list = [
+        PendingReq(10, torch.arange(24, dtype=torch.int32), SamplingParams(max_tokens=4)),
+        PendingReq(12, torch.arange(100, 108, dtype=torch.int32), SamplingParams(max_tokens=4)),
+        PendingReq(11, torch.arange(200, 208, dtype=torch.int32), SamplingParams(max_tokens=4)),
+        PendingReq(13, torch.arange(300, 301, dtype=torch.int32), SamplingParams(max_tokens=4)),
+    ]
+
+    first = pm.schedule_next_batch(CHUNK)
+    assert [req.uid for req in first.reqs] == [first_uid]
+    cm.allocate_paged(first.reqs)
+    first.reqs[0].complete_one()
+    assert [pending.uid for pending in pm.pending_list] == (
+        [10, 12, 11, 13] if window == 1 else [10, 11, 13]
+    )
+
+
+@pytest.mark.parametrize(("head_output", "first_uid"), [(4, 10), (64, 12)])
+def test_shortest_admission_skips_unready_prompts_and_falls_back_to_fifo(head_output, first_uid):
+    from freetoken.core import SamplingParams
+    from freetoken.scheduler.utils import PendingReq
+
+    _cm, tm, _dm, pm = _build_managers(num_pages=64)
+    pm.admission_window = 3
+    pm.pending_list = [
+        PendingReq(10, torch.arange(8, dtype=torch.int32), SamplingParams(max_tokens=head_output)),
+        PendingReq(11, torch.arange(100, 104, dtype=torch.int32), SamplingParams(max_tokens=64)),
+        PendingReq(12, torch.arange(200, 210, dtype=torch.int32), SamplingParams(max_tokens=4)),
+    ]
+    first = pm.schedule_next_batch(CHUNK)
+
+    assert [r.uid for r in first.reqs] == [first_uid]
+    assert tm.available_size == MAX_RUNNING - 1
+    assert [p.uid for p in pm.pending_list] == ([11, 12] if head_output == 4 else [12, 10, 11])
+
+
+def test_shortest_admission_limits_bypasses_and_keeps_continuations_first():
+    from freetoken.core import SamplingParams
+    from freetoken.scheduler.utils import PendingReq
+
+    cm, tm, _dm, pm = _build_managers(num_pages=64)
+    pm.admission_window = 3
+    pm.admission_max_bypasses = 2
+    long_req = PendingReq(10, torch.arange(24, dtype=torch.int32), SamplingParams(max_tokens=4))
+    pm.pending_list = [long_req]
+
+    for index in range(2):
+        uid = 20 + index
+        start = 100 + index * CHUNK
+        pm.pending_list.append(
+            PendingReq(uid, torch.arange(start, start + CHUNK, dtype=torch.int32), SamplingParams(max_tokens=4))
+        )
+        short_batch = pm.schedule_next_batch(CHUNK)
+        assert [req.uid for req in short_batch.reqs] == [uid]
+        req = short_batch.reqs[0]
+        cm.allocate_paged(short_batch.reqs)
+        req.complete_one()
+        cm.cache_req(req, finished=True)
+        tm.free(req.table_idx)
+    assert long_req.admission_bypasses == 2
+
+    pm.pending_list.append(
+        PendingReq(22, torch.arange(200, 208, dtype=torch.int32), SamplingParams(max_tokens=4))
+    )
+    first = pm.schedule_next_batch(CHUNK)
+    assert first.prompt_admissions == [(10, 24, 0)]
+    cm.allocate_paged(first.reqs)
+    first.reqs[0].complete_one()
+    continued = pm.schedule_next_batch(CHUNK)
+    assert [(req.uid, req.extend_len) for req in continued.reqs] == [(10, CHUNK)]
+    assert continued.prompt_admissions == []
+    assert [pending.uid for pending in pm.pending_list] == [10, 22]
+
+
+def test_shortest_admission_keeps_blocked_protected_head_until_cancel():
+    from freetoken.core import SamplingParams
+    from freetoken.scheduler.utils import PendingReq
+
+    cm, tm, dm, pm = _build_managers(num_pages=64)
+    pm.admission_window = 3
+    pm.admission_max_bypasses = 1
+    pm.pending_list = [
+        PendingReq(9, torch.arange(100, 132, dtype=torch.int32), SamplingParams(max_tokens=4))
+    ]
+    active = pm.schedule_next_batch(32).reqs[0]
+    cm.allocate_paged([active])
+    active.complete_one()
+    dm.filter_reqs([active])
+
+    head = PendingReq(10, torch.arange(32, dtype=torch.int32), SamplingParams(max_tokens=4))
+    pm.pending_list = [
+        head,
+        PendingReq(11, torch.arange(200, 208, dtype=torch.int32), SamplingParams(max_tokens=4)),
+        PendingReq(12, torch.arange(300, 308, dtype=torch.int32), SamplingParams(max_tokens=4)),
+    ]
+    first = pm.schedule_next_batch(CHUNK)
+    assert first.prompt_admissions == [(11, CHUNK, 0)]
+    cm.allocate_paged(first.reqs)
+    first.reqs[0].complete_one()
+    dm.filter_reqs(first.reqs)
+    assert head.admission_bypasses == 1
+    assert pm.schedule_next_batch(CHUNK) is None
+    assert tm.available_size == MAX_RUNNING - 2
+    assert pm.abort_req(head.uid) is None  # never admitted
+    assert pm.schedule_next_batch(CHUNK).prompt_admissions == [(12, CHUNK, 0)]

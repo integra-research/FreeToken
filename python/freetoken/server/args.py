@@ -464,6 +464,20 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--prefill-admission-window",
+        type=_positive_int,
+        default=ServerArgs.prefill_admission_window,
+        help="Rank up to this many new prompts by input token count for admission. 1 uses FIFO.",
+    )
+
+    parser.add_argument(
+        "--prefill-admission-max-bypasses",
+        type=_positive_int,
+        default=ServerArgs.prefill_admission_max_bypasses,
+        help="Serve a waiting prompt in FIFO order after this many younger admissions pass it.",
+    )
+
+    parser.add_argument(
         "--scheduler-trace",
         action="store_true",
         help="Log JSON scheduler batch choices and prefill admission stalls for profiling.",

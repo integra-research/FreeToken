@@ -25,6 +25,7 @@ class PendingReq:
     # timing/draft counters; add_one_req stamps enqueued_at on it, and every chunk
     # Req built from this pending request shares the same instance
     stats: ReqStats = field(default_factory=ReqStats)
+    admission_bypasses: int = 0
 
     @property
     def input_len(self) -> int:

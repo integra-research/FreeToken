@@ -48,6 +48,8 @@ parsers all resolve automatically from the checkpoint and the GPU.
 | `--max-seq-len-override` | from checkpoint | Max sequence length |
 | `--max-prefill-length` | 8192 | Chunked-prefill chunk size in tokens; with offloaded experts see [performance/prefill.md](performance/prefill.md) |
 | `--cuda-graph-max-bs`, `--graph` | = max running requests | Max batch size captured as CUDA graphs |
+| `--prefill-admission-window` | 1 | Try new prompts in increasing input length within this many queue entries once per prefill batch. Continuations keep priority and a window of 1 uses FIFO |
+| `--prefill-admission-max-bypasses` | 2 | After this many younger admissions pass a prompt, require FIFO at that prompt before considering later entries |
 | `--prefill-decode-burst` | 0 | With a positive limit, schedule one decode batch after N consecutive prefill batches while decode is ready. 0 keeps prefill-first scheduling |
 | `--decode-log-interval` | 40 | Scheduler status line every N decode steps |
 | `--scheduler-trace` | off | Log batch selections and prefill admission stalls as JSON on rank 0. Timestamps and scheduling durations come from the host clock |
