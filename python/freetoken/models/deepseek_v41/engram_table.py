@@ -114,9 +114,13 @@ class EngramDiskTable:
         self.scales = source.scales
         self.device = device
         stored = source.head_dim if source.ggml_type is None else source.row_bytes
+        retained_cache_bytes = int(os.getenv("FREETOKEN_ENGRAM_ROW_CACHE_BYTES_PER_TABLE", "0"))
+        if retained_cache_bytes < 0:
+            raise ValueError("FREETOKEN_ENGRAM_ROW_CACHE_BYTES_PER_TABLE must be nonnegative")
         self.store = RowStore(
             paths=[source.path], extent_file=[0], extent_base=[source.base], rows_per_extent=source.num_rows,
             row_bytes=stored, row_stride=stored, use_io_uring=use_io_uring,
+            retained_cache_bytes=retained_cache_bytes,
         )
         # the graph staging is allocated up front (pinned alloc inside capture is illegal) and
         # outlives any one capture so a re-capture keeps the same pointers; the eager staging
